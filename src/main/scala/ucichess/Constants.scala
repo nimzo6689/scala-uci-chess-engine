@@ -1,6 +1,7 @@
 package ucichess
 
-import chess.{Bishop, Knight, Queen, Role, Rook}
+import chess.Role
+import chess.Role.*
 
 object Constants:
   val MateScore = 30000

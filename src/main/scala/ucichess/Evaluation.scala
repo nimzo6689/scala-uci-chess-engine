@@ -3,6 +3,8 @@ package ucichess
 import Constants.*
 import chess.*
 import chess.Bitboard.*
+import chess.Color.*
+import chess.Role.*
 
 object Evaluation:
   private final case class PhaseScore(mg: Int = 0, eg: Int = 0):

@@ -12,17 +12,17 @@ class ChessRulesChecks extends munit.FunSuite:
 
   test("castling, en passant, and promotions are legal"):
     val castlingPosition = readFen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
-    val castlingMoves = castlingPosition.legalMoves.map(_.uci).toSet
+    val castlingMoves = ChessRules.legalMoves(castlingPosition).map(_.toUci.uci).toSet
     assert(castlingMoves.contains("e1g1"))
     assert(castlingMoves.contains("e1c1"))
 
     val enPassantPosition = readFen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")
-    assert(enPassantPosition.legalMoves.exists(_.uci == "e5d6"))
+    assert(ChessRules.legalMoves(enPassantPosition).exists(_.toUci.uci == "e5d6"))
 
     val promotionPosition = readFen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
     assert(
       List("a7a8q", "a7a8r", "a7a8b", "a7a8n").forall(move =>
-        promotionPosition.legalMoves.exists(_.uci == move)
+        ChessRules.legalMoves(promotionPosition).exists(_.toUci.uci == move)
       )
     )
 
@@ -47,7 +47,12 @@ class ChessRulesChecks extends munit.FunSuite:
     assert(Uci.Move("e2e4").exists(_.apply(Standard.initialPosition).isRight))
     assert(Uci.Move("e2e5").exists(_.apply(Standard.initialPosition).isLeft))
     val kingCapture = readFen("4k3/4Q3/8/8/8/8/8/4K3 w - - 0 1")
-    assert(!kingCapture.legalMoves.exists(_.uci == "e7e8"))
+    assert(!ChessRules.legalMoves(kingCapture).exists(_.toUci.uci == "e7e8"))
+    assert(
+      UciEngine.parsePosition(
+        List("fen", "4k3/4Q3/8/8/8/8/8/4K3", "w", "-", "-", "0", "1", "moves", "e7e8")
+      ).isLeft
+    )
     assert(Fen.readWithMoveNumber(Standard, Fen.Full("invalid")).isEmpty)
 
   private def readFen(value: String): Position =
@@ -55,4 +60,4 @@ class ChessRulesChecks extends munit.FunSuite:
 
   private def perft(position: Position, depth: Int): Long =
     if depth == 0 then 1L
-    else position.legalMoves.map(move => perft(move.after, depth - 1)).sum
+    else ChessRules.legalMoves(position).map(move => perft(move.after, depth - 1)).sum

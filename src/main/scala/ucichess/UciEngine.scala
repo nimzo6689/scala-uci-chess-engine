@@ -119,7 +119,17 @@ object UciEngine:
             val next = Uci
               .Move(moveText.toLowerCase)
               .toRight(s"invalid UCI move: $moveText")
-              .flatMap(_.apply(current).left.map(_.toString))
+              .flatMap(_.apply(current).left.map(_.value))
+              .flatMap: moveOrDrop =>
+                moveOrDrop.move
+                  .flatMap(move =>
+                    ChessRules.legalMoves(current).find(candidate =>
+                      candidate.orig == move.orig &&
+                      candidate.dest == move.dest &&
+                      candidate.promotion == move.promotion
+                    )
+                  )
+                  .toRight(s"invalid UCI move: $moveText")
               .map(_.after)
             next match
               case Right(updated) => applyMoves(tail, updated)
@@ -162,7 +172,8 @@ object UciEngine:
 
   private def startSearch(state: EngineState, limits: GoLimits): EngineState =
     val root = state.position
-    val bookMove = state.openingHistory.flatMap(OpeningBook.pickMove(_, root.legalMoves))
+    val bookMove =
+      state.openingHistory.flatMap(OpeningBook.pickMove(_, ChessRules.legalMoves(root)))
 
     bookMove match
       case Some(move) =>
@@ -192,7 +203,7 @@ object UciEngine:
               else iterativeDeepening(depth + 1, updatedBest)
 
         val worker = new Thread(() =>
-          val bestMove = root.legalMoves.headOption.flatMap: initialMove =>
+          val bestMove = ChessRules.legalMoves(root).headOption.flatMap: initialMove =>
             if control.shouldStop then Some(initialMove)
             else iterativeDeepening(1, Some(initialMove))
           println(s"bestmove ${bestMove.fold("0000")(move => Uci(move).uci)}")

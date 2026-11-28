@@ -1,0 +1,6 @@
+[submodule "third_party/scalachess"]
+	path = third_party/scalachess
+	url = https://github.com/lichess-org/scalachess.git
+[submodule "third_party/scalalib"]
+	path = third_party/scalalib
+	url = https://github.com/lichess-org/scalalib.git

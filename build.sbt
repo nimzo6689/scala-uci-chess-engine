@@ -1,10 +1,39 @@
-ThisBuild / scalaVersion := "3.10.0"
+import sbtassembly.AssemblyPlugin.defaultShellScript
+
+ThisBuild / scalaVersion := "3.10.1"
+
+val catsVersion = "2.13.0"
+
+def vendoredChessSources(root: File): Seq[File] = Seq(
+  root / "third_party" / "scalalib" / "core" / "src" / "main" / "scala",
+  root / "third_party" / "scalalib" / "model" / "src" / "main" / "scala",
+  root / "third_party" / "scalachess" / "core" / "src" / "main" / "scala"
+)
+
+// scalachess 本体は Native 向けに公開されていない。
+// third_party のソースを JVM / Scala Native の各プロジェクトで直接コンパイルする。
+val scalachessJvmDependencies = Seq(
+  "org.typelevel" %% "cats-core" % catsVersion,
+  "org.typelevel" %% "alleycats-core" % catsVersion,
+  "org.typelevel" %% "cats-parse" % "1.1.0",
+  "dev.optics" %% "monocle-core" % "3.3.0",
+  "org.typelevel" %% "kittens" % "3.5.0",
+  "com.lihaoyi" %% "pprint" % "0.9.6"
+)
 
 lazy val root = (project in file("."))
   .settings(
     name := "jvm-chess-engine",
-    assembly / assemblyJarName := "jvm-chess-engine.jar",
-    assembly / assemblyOutputPath := target.value / "jvm-chess-engine.jar",
+    Compile / unmanagedSourceDirectories ++= vendoredChessSources(baseDirectory.value),
+    scalacOptions += "-language:postfixOps",
+    Compile / mainClass := Some("ucichess.ucichess"),
+    assembly / mainClass := Some("ucichess.ucichess"),
+    assembly / assemblyOption := (assembly / assemblyOption).value.withPrependShellScript(
+      Some(defaultShellScript)
+    ),
+    assembly / assemblyJarName := "jvm-chess-engine",
+    assembly / assemblyOutputPath := target.value / "jvm-chess-engine",
+    libraryDependencies ++= scalachessJvmDependencies,
     libraryDependencies += "org.scalameta" %% "munit" % "1.3.6" % Test
   )
 
@@ -12,7 +41,17 @@ lazy val native = (project in file("native"))
   .enablePlugins(ScalaNativePlugin)
   .settings(
     name := "scala-native-chess-engine",
+    Compile / unmanagedSourceDirectories ++= vendoredChessSources(baseDirectory.value.getParentFile),
     Compile / unmanagedSourceDirectories += baseDirectory.value.getParentFile / "src" / "main" / "scala",
+    scalacOptions += "-language:postfixOps",
     Compile / mainClass := Some("ucichess.ucichess"),
-    Compile / crossTarget := (LocalRootProject / target).value
+    Compile / crossTarget := (LocalRootProject / target).value,
+    libraryDependencies ++= Seq(
+      "org.typelevel" %%% "cats-core" % catsVersion,
+      "org.typelevel" %%% "alleycats-core" % catsVersion,
+      "org.typelevel" %%% "cats-parse" % "1.1.0",
+      "dev.optics" %%% "monocle-core" % "3.3.0",
+      "org.typelevel" %%% "kittens" % "3.5.0",
+      "com.lihaoyi" %%% "pprint" % "0.9.6"
+    )
   )

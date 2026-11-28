@@ -1,0 +1,101 @@
+{
+  "metadata": {
+    "timestamp": "2026-11-27T14:49:59.242988473Z",
+    "roundCount": 5,
+    "gamesPerMatchup": 10,
+    "initialTimeMs": 60000,
+    "incrementMs": 1000,
+    "maxPly": 200,
+    "stockfishSkillLevel": 20,
+    "stockfishElo": 1350,
+    "referenceElo": 1350,
+    "elapsedSeconds": 1853
+  },
+  "ratings": {
+    "native": {
+      "wins": 0,
+      "losses": 10,
+      "draws": 0,
+      "totalGames": 10,
+      "score": 0.0,
+      "winRate": 0.0000,
+      "eloDifference": -800.0,
+      "estimatedElo": 550.0,
+      "errorMargin95pct": 0.0
+    }
+  },
+  "games": {
+    "nativeVsStockfish": [
+      {
+        "round": 1,
+        "white": "native",
+        "black": "stockfish",
+        "result": "0-1",
+        "plyCount": 114
+      },
+      {
+        "round": 1,
+        "white": "stockfish",
+        "black": "native",
+        "result": "1-0",
+        "plyCount": 35
+      },
+      {
+        "round": 2,
+        "white": "native",
+        "black": "stockfish",
+        "result": "0-1",
+        "plyCount": 52
+      },
+      {
+        "round": 2,
+        "white": "stockfish",
+        "black": "native",
+        "result": "1-0",
+        "plyCount": 77
+      },
+      {
+        "round": 3,
+        "white": "native",
+        "black": "stockfish",
+        "result": "0-1",
+        "plyCount": 98
+      },
+      {
+        "round": 3,
+        "white": "stockfish",
+        "black": "native",
+        "result": "1-0",
+        "plyCount": 135
+      },
+      {
+        "round": 4,
+        "white": "native",
+        "black": "stockfish",
+        "result": "0-1",
+        "plyCount": 74
+      },
+      {
+        "round": 4,
+        "white": "stockfish",
+        "black": "native",
+        "result": "1-0",
+        "plyCount": 59
+      },
+      {
+        "round": 5,
+        "white": "native",
+        "black": "stockfish",
+        "result": "0-1",
+        "plyCount": 72
+      },
+      {
+        "round": 5,
+        "white": "stockfish",
+        "black": "native",
+        "result": "1-0",
+        "plyCount": 73
+      }
+    ]
+  }
+}

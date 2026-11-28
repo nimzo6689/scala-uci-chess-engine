@@ -56,7 +56,7 @@ object Search:
     if control.shouldStop then SearchResult(0, None, stopped = true)
     else
       control.incrementNodes()
-      val moves = position.legalMoves
+      val moves = ChessRules.legalMoves(position)
       terminalOrDraw(position, moves, ply).getOrElse:
         val inCheck = position.check.yes
         val standPat = if inCheck then -SearchInfinity else evaluate(position)
@@ -85,7 +85,7 @@ object Search:
     else if depth <= 0 then quiescence(position, alpha, beta, ply, control)
     else
       control.incrementNodes()
-      val moves = position.legalMoves
+      val moves = ChessRules.legalMoves(position)
       terminalOrDraw(position, moves, ply).getOrElse:
         searchMoves(orderMoves(moves), alpha, beta, -SearchInfinity, None, control):
           (move, currentAlpha) =>

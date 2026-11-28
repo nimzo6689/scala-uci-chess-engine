@@ -1,7 +1,9 @@
 //> using scala 3.10.1
 //> using option -Wunused:imports
+//> using dep "org.duckdb:duckdb_jdbc:2.0.1.0"
 
 import java.io.*
+import java.sql.{Connection, DriverManager, Timestamp}
 import java.time.{Duration, Instant}
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -28,6 +30,7 @@ object Config:
   val nativeBinary      = "target/scala-native-chess-engine"
   // 出力ファイル
   val outputFile        = "rating-results.json"
+  val duckdbFile        = "rating-results.duckdb"
 
 // ─── UCI エンジンプロセスの管理 ──────────────────────────────────────────
 class UciEngine(name: String, cmd: Seq[String], cwd: File):
@@ -300,12 +303,228 @@ def toJson(
       |  }
       |}""".stripMargin
 
+// ─── DuckDB 永続化 ───────────────────────────────────────────────────────
+case class BuildVersionInfo(
+  engineName: String,
+  fileName: String,
+  lastModified: Instant
+)
+
+def getBuildVersionInfo(engineName: String, binaryPath: String): BuildVersionInfo =
+  val file = File(binaryPath)
+  val lastMod =
+    if file.exists() then Instant.ofEpochMilli(file.lastModified())
+    else Instant.EPOCH
+  BuildVersionInfo(engineName, file.getName, lastMod)
+
+class DuckDbStore(dbPath: String) extends AutoCloseable:
+  private val conn: Connection = DriverManager.getConnection(s"jdbc:duckdb:$dbPath")
+  initSchema()
+
+  private def initSchema(): Unit =
+    Using.resource(conn.createStatement()): stmt =>
+      stmt.execute("CREATE SEQUENCE IF NOT EXISTS seq_build_versions START 1")
+      stmt.execute("CREATE SEQUENCE IF NOT EXISTS seq_metadata START 1")
+      stmt.execute("CREATE SEQUENCE IF NOT EXISTS seq_results START 1")
+
+      stmt.execute(
+        """CREATE TABLE IF NOT EXISTS build_versions (
+          |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_build_versions'),
+          |  engine_name VARCHAR NOT NULL,
+          |  file_name VARCHAR NOT NULL,
+          |  last_modified TIMESTAMP NOT NULL,
+          |  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          |  UNIQUE (file_name, last_modified)
+          |)""".stripMargin
+      )
+
+      stmt.execute(
+        """CREATE TABLE IF NOT EXISTS metadata (
+          |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_metadata'),
+          |  started_at TIMESTAMP NOT NULL,
+          |  round_count INTEGER NOT NULL,
+          |  games_per_matchup INTEGER NOT NULL,
+          |  initial_time_ms BIGINT NOT NULL,
+          |  increment_ms BIGINT NOT NULL,
+          |  max_ply INTEGER NOT NULL,
+          |  stockfish_skill_level INTEGER NOT NULL,
+          |  stockfish_elo INTEGER NOT NULL,
+          |  reference_elo INTEGER NOT NULL,
+          |  elapsed_seconds BIGINT
+          |)""".stripMargin
+      )
+
+      stmt.execute(
+        """CREATE TABLE IF NOT EXISTS results (
+          |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_results'),
+          |  metadata_id BIGINT NOT NULL REFERENCES metadata(id),
+          |  build_version_id BIGINT NOT NULL REFERENCES build_versions(id),
+          |  round INTEGER NOT NULL,
+          |  game_index INTEGER NOT NULL,
+          |  engine_name VARCHAR NOT NULL,
+          |  engine_color VARCHAR NOT NULL,
+          |  white_engine VARCHAR NOT NULL,
+          |  black_engine VARCHAR NOT NULL,
+          |  result VARCHAR NOT NULL,
+          |  engine_outcome VARCHAR NOT NULL,
+          |  ply_count INTEGER NOT NULL,
+          |  moves VARCHAR NOT NULL,
+          |  played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          |)""".stripMargin
+      )
+
+      stmt.execute(
+        """CREATE OR REPLACE VIEW rating_summary AS
+          |WITH stats AS (
+          |  SELECT
+          |    b.engine_name,
+          |    b.file_name,
+          |    b.last_modified,
+          |    m.reference_elo,
+          |    COUNT(*) AS total_games,
+          |    SUM(CASE WHEN r.engine_outcome = 'win'  THEN 1 ELSE 0 END) AS wins,
+          |    SUM(CASE WHEN r.engine_outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+          |    SUM(CASE WHEN r.engine_outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
+          |    SUM(CASE
+          |      WHEN r.engine_outcome = 'win'  THEN 1.0
+          |      WHEN r.engine_outcome = 'draw' THEN 0.5
+          |      ELSE 0.0
+          |    END) AS score
+          |  FROM results r
+          |  JOIN build_versions b ON r.build_version_id = b.id
+          |  JOIN metadata m       ON r.metadata_id = m.id
+          |  GROUP BY b.engine_name, b.file_name, b.last_modified, m.reference_elo
+          |),
+          |elo AS (
+          |  SELECT
+          |    *,
+          |    CASE WHEN total_games > 0 THEN score / total_games ELSE 0.5 END AS win_rate
+          |  FROM stats
+          |)
+          |SELECT
+          |  engine_name,
+          |  file_name,
+          |  last_modified,
+          |  ROUND(
+          |    reference_elo + CASE
+          |      WHEN win_rate <= 0.0 THEN -800.0
+          |      WHEN win_rate >= 1.0 THEN  800.0
+          |      ELSE -400.0 * LOG10(1.0 / win_rate - 1.0)
+          |    END,
+          |    0
+          |  ) AS estimated_elo,
+          |  ROUND(
+          |    CASE
+          |      WHEN total_games > 0 THEN
+          |        1.96 * SQRT(win_rate * (1.0 - win_rate) / total_games)
+          |        * (400.0 / (LN(10) * GREATEST(win_rate * (1.0 - win_rate), 0.001)))
+          |      ELSE 0.0
+          |    END,
+          |    0
+          |  ) AS error_margin_95,
+          |  wins,
+          |  losses,
+          |  draws,
+          |  total_games,
+          |  ROUND(win_rate * 100.0, 1) AS win_rate_pct
+          |FROM elo""".stripMargin
+      )
+
+  def getOrCreateBuildVersion(info: BuildVersionInfo): Long =
+    val ts = Timestamp.from(info.lastModified)
+    Using.resource(conn.prepareStatement(
+      "SELECT id FROM build_versions WHERE file_name = ? AND last_modified = ?"
+    )): ps =>
+      ps.setString(1, info.fileName)
+      ps.setTimestamp(2, ts)
+      Using.resource(ps.executeQuery()): rs =>
+        if rs.next() then rs.getLong(1)
+        else
+          Using.resource(conn.prepareStatement(
+            """INSERT INTO build_versions (engine_name, file_name, last_modified)
+              |VALUES (?, ?, ?)
+              |RETURNING id""".stripMargin
+          )): ins =>
+            ins.setString(1, info.engineName)
+            ins.setString(2, info.fileName)
+            ins.setTimestamp(3, ts)
+            Using.resource(ins.executeQuery()): insRs =>
+              insRs.next()
+              insRs.getLong(1)
+
+  def insertMetadata(startedAt: Instant): Long =
+    Using.resource(conn.prepareStatement(
+      """INSERT INTO metadata (
+        |  started_at, round_count, games_per_matchup, initial_time_ms,
+        |  increment_ms, max_ply, stockfish_skill_level, stockfish_elo, reference_elo
+        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |RETURNING id""".stripMargin
+    )): ps =>
+      ps.setTimestamp(1, Timestamp.from(startedAt))
+      ps.setInt(2, Config.roundCount)
+      ps.setInt(3, Config.roundCount * 2)
+      ps.setLong(4, Config.initialTimeMs)
+      ps.setLong(5, Config.incrementMs)
+      ps.setInt(6, Config.maxPly)
+      ps.setInt(7, Config.stockfishSkill)
+      ps.setInt(8, Config.stockfishElo)
+      ps.setInt(9, Config.stockfishElo)
+      Using.resource(ps.executeQuery()): rs =>
+        rs.next()
+        rs.getLong(1)
+
+  def updateMetadataElapsed(metadataId: Long, elapsedSeconds: Long): Unit =
+    Using.resource(conn.prepareStatement(
+      "UPDATE metadata SET elapsed_seconds = ? WHERE id = ?"
+    )): ps =>
+      ps.setLong(1, elapsedSeconds)
+      ps.setLong(2, metadataId)
+      ps.executeUpdate()
+
+  def insertResult(
+    metadataId: Long,
+    buildVersionId: Long,
+    gameIndex: Int,
+    engineName: String,
+    engineIsWhite: Boolean,
+    game: GameRecord
+  ): Unit =
+    val outcome = (engineIsWhite, game.result) match
+      case (true, GameResult.WhiteWin) | (false, GameResult.BlackWin) => "win"
+      case (true, GameResult.BlackWin) | (false, GameResult.WhiteWin) => "loss"
+      case (_, GameResult.Draw)                                       => "draw"
+
+    Using.resource(conn.prepareStatement(
+      """INSERT INTO results (
+        |  metadata_id, build_version_id, round, game_index,
+        |  engine_name, engine_color, white_engine, black_engine,
+        |  result, engine_outcome, ply_count, moves
+        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+    )): ps =>
+      ps.setLong(1, metadataId)
+      ps.setLong(2, buildVersionId)
+      ps.setInt(3, game.round)
+      ps.setInt(4, gameIndex)
+      ps.setString(5, engineName)
+      ps.setString(6, if engineIsWhite then "white" else "black")
+      ps.setString(7, game.whiteEngine)
+      ps.setString(8, game.blackEngine)
+      ps.setString(9, gameResultStr(game.result))
+      ps.setString(10, outcome)
+      ps.setInt(11, game.plyCount)
+      ps.setString(12, game.moves.mkString(" "))
+      ps.executeUpdate()
+
+  override def close(): Unit =
+    conn.close()
+
 def runMatchup(
   displayName: String,
   engineName: String,
   engineShortLabel: String,
   engineCmd: Seq[String],
-  cwd: File
+  cwd: File,
+  onGameFinished: (Int, Boolean, GameRecord) => Unit
 ): (EloResult, Seq[GameRecord]) =
   println(s"▶ $displayName vs Stockfish 開始")
   val games = mutable.ListBuffer.empty[GameRecord]
@@ -336,6 +555,8 @@ def runMatchup(
         games += game
 
         val gameIdx    = (round - 1) * 2 + gameNum + 1
+        onGameFinished(gameIdx, engineIsWhite, game)
+
         val totalGames = Config.roundCount * 2
         val resultStr  = gameResultStr(game.result)
         val side       = if engineIsWhite then "W" else "B"
@@ -400,26 +621,38 @@ def parseArgs(args: Seq[String]): CliOptions =
   println("=" * 60)
   println()
 
-  val jvmResult = Option.when(opts.runJvm):
-    runMatchup(
-      displayName = "JVM版",
-      engineName = "jvm",
-      engineShortLabel = "JVM",
-      engineCmd = Seq(s"./${Config.jvmBinary}"),
-      cwd = cwd
-    )
+  val (jvmResult, nativeResult, elapsedSec) = Using.resource(DuckDbStore(Config.duckdbFile)): db =>
+    val metadataId = db.insertMetadata(startTime)
 
-  val nativeResult = Option.when(opts.runNative):
-    runMatchup(
-      displayName = "Native版",
-      engineName = "native",
-      engineShortLabel = "Native",
-      engineCmd = Seq(s"./${Config.nativeBinary}"),
-      cwd = cwd
-    )
+    val jvmRes = Option.when(opts.runJvm):
+      val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("jvm", Config.jvmBinary))
+      runMatchup(
+        displayName = "JVM版",
+        engineName = "jvm",
+        engineShortLabel = "JVM",
+        engineCmd = Seq(s"./${Config.jvmBinary}"),
+        cwd = cwd,
+        onGameFinished = (gameIdx, engineIsWhite, game) =>
+          db.insertResult(metadataId, buildVersionId, gameIdx, "jvm", engineIsWhite, game)
+      )
+
+    val nativeRes = Option.when(opts.runNative):
+      val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("native", Config.nativeBinary))
+      runMatchup(
+        displayName = "Native版",
+        engineName = "native",
+        engineShortLabel = "Native",
+        engineCmd = Seq(s"./${Config.nativeBinary}"),
+        cwd = cwd,
+        onGameFinished = (gameIdx, engineIsWhite, game) =>
+          db.insertResult(metadataId, buildVersionId, gameIdx, "native", engineIsWhite, game)
+      )
+
+    val elapsed = Duration.between(startTime, Instant.now()).getSeconds
+    db.updateMetadataElapsed(metadataId, elapsed)
+    (jvmRes, nativeRes, elapsed)
 
   // --- 結果集計 ---
-  val elapsedSec = Duration.between(startTime, Instant.now()).getSeconds
   val json       = toJson(jvmResult, nativeResult, elapsedSec)
 
   val outFile = File(Config.outputFile)
@@ -438,4 +671,5 @@ def parseArgs(args: Seq[String]): CliOptions =
   nativeResult.foreach((e, _) => printSummary("Native版:", e))
   println(s"  所要時間: ${elapsedSec}秒")
   println(s"  結果ファイル: ${outFile.getAbsolutePath}")
+  println(s"  DuckDB: ${File(Config.duckdbFile).getAbsolutePath}")
   println("=" * 60)

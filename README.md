@@ -70,7 +70,7 @@ sbt "native/nativeLink"
 
 ## レーティング計測方法
 
-2+1(Blitz) にて Stockfish と対戦し、想定されるレーティングを計測できます。
+Stockfish と対戦し、想定されるレーティングを計測できます。
 
 ```sh
 # JVM 版と Native 版の両方を計測
@@ -81,6 +81,29 @@ scala-cli run measure-rating.scala -- --jvm
 
 # Native 版のみ計測
 scala-cli run measure-rating.scala -- --native
+```
+
+### DuckDB での結果保存と集計 SQL
+
+計測実行時、カレントディレクトリに `rating-results.duckdb` が存在しない場合は新規作成し、既存の `results` テーブル等がある場合はそのまま追記します。1 試合終了ごとに `results` テーブルへ結果が出力されます。
+
+#### テーブル構成
+
+- `build_versions`: エンジンのビルドバージョン情報（`file_name`, `last_modified`）
+- `metadata`: 実行ごとの設定・計測メタデータ（`started_at`, `round_count`, `initial_time_ms`, `stockfish_elo`, `reference_elo`, `elapsed_seconds` など）
+- `results`: 1 試合ごとの対局結果（`metadata_id`, `build_version_id`, `round`, `game_index`, `engine_name`, `engine_color`, `result`, `engine_outcome`, `ply_count`, `moves` など）
+
+#### 集計ビュー
+
+計測スクリプトを実行すると、推定 ELO・95% 信頼区間・勝敗数・勝率をまとめた `rating_summary` ビューが作成されます。ビルドバージョンごとの集計は次の SQL で確認できます。
+
+```sql
+SELECT * FROM rating_summary
+ORDER BY last_modified DESC, engine_name;
+```
+
+```sh
+duckdb rating-results.duckdb
 ```
 
 ## Bloop

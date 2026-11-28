@@ -5,8 +5,39 @@ Scala 3 で実装した sbt 構成の UCI 対応チェスエンジンです。
 
 scalachess は Scala Native 向けアーティファクトを公開していないため、`third_party/scalachess` と、その依存である `third_party/scalalib` を Git submodule として取り込み、このリポジトリの sbt からソースをコンパイルします。
 
+## セットアップ
+
+### 1. Submodule の取得
+
 ```sh
 git submodule update --init
+```
+
+### 2. Java / Scala / sbt / scala-cli
+
+`mise.toml` に Java（Temurin 21）、sbt、Scala が定義されています。`mise` を使っている場合は以下でまとめて導入できます。
+
+```sh
+mise install
+```
+
+レーティング計測スクリプト（`measure-rating.scala`）の実行には `scala-cli` も必要です。
+
+### 3. Scala Native ビルド用の C/LLVM ツールチェーン（Ubuntu / Debian）
+
+Scala Native 版のビルドでは `clang` と `lld`（[build.sbt](build.sbt) で `LTO.thin` を有効にしているため）および標準のビルドツールが必要です。
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential clang lld
+```
+
+### 4. レーティング計測用の Stockfish（Ubuntu / Debian）
+
+`measure-rating.scala` は `/usr/games/stockfish` を参照して対局を行います。
+
+```sh
+sudo apt-get install -y stockfish
 ```
 
 ## 実行

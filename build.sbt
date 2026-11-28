@@ -1,4 +1,4 @@
-import sbtassembly.AssemblyPlugin.defaultShellScript
+import scala.scalanative.build.*
 
 ThisBuild / scalaVersion := "3.10.1"
 
@@ -25,11 +25,27 @@ lazy val root = (project in file("."))
   .settings(
     name := "jvm-chess-engine",
     Compile / unmanagedSourceDirectories ++= vendoredChessSources(baseDirectory.value),
-    scalacOptions += "-language:postfixOps",
+    scalacOptions ++= Seq(
+      "-language:postfixOps",
+      "-opt",
+      "-opt-inline:**"
+    ),
     Compile / mainClass := Some("ucichess.ucichess"),
+    Compile / run / fork := true,
+    Compile / run / javaOptions ++= Seq(
+      "-Xms256m",
+      "-Xmx1g",
+      "-XX:+UseParallelGC",
+      "-XX:+AlwaysPreTouch"
+    ),
     assembly / mainClass := Some("ucichess.ucichess"),
     assembly / assemblyOption := (assembly / assemblyOption).value.withPrependShellScript(
-      Some(defaultShellScript)
+      Some(
+        Seq(
+          "#!/usr/bin/env sh",
+          """exec java -Xms256m -Xmx1g -XX:+UseParallelGC -XX:+AlwaysPreTouch $JAVA_OPTS -jar "$0" "$@""""
+        )
+      )
     ),
     assembly / assemblyJarName := "jvm-chess-engine",
     assembly / assemblyOutputPath := target.value / "jvm-chess-engine",
@@ -46,6 +62,12 @@ lazy val native = (project in file("native"))
     scalacOptions += "-language:postfixOps",
     Compile / mainClass := Some("ucichess.ucichess"),
     Compile / crossTarget := (LocalRootProject / target).value,
+    nativeConfig ~= { c =>
+      c.withMode(Mode.releaseFull)
+        .withLTO(LTO.thin)
+        .withOptimize(true)
+        .withCompileOptions(c.compileOptions :+ "-march=native")
+    },
     libraryDependencies ++= Seq(
       "org.typelevel" %%% "cats-core" % catsVersion,
       "org.typelevel" %%% "alleycats-core" % catsVersion,

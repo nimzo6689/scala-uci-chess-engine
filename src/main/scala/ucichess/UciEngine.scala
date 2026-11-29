@@ -173,7 +173,7 @@ object UciEngine:
   private def startSearch(state: EngineState, limits: GoLimits): EngineState =
     val root = state.position
     val bookMove =
-      state.openingHistory.flatMap(OpeningBook.pickMove(_, ChessRules.legalMoves(root)))
+      state.openingHistory.flatMap(OpeningBook.pickMove(_, root))
 
     bookMove match
       case Some(move) =>
@@ -216,6 +216,7 @@ object UciEngine:
   private def handleCommand(state: EngineState, command: UciCommand): (EngineState, Boolean) =
     command match
       case UciCommand.UciInfo =>
+        OpeningBook.preload()
         println("id name ScalaChess")
         println("id author OpenAI")
         println("uciok")

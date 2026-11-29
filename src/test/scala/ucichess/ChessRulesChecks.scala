@@ -55,6 +55,15 @@ class ChessRulesChecks extends munit.FunSuite:
     )
     assert(Fen.readWithMoveNumber(Standard, Fen.Full("invalid")).isEmpty)
 
+  test("opening book selects a legal continuation"):
+    val initialMoves = ChessRules.legalMoves(Standard.initialPosition)
+    val firstMove = OpeningBook.pickMove(Nil, Standard.initialPosition)
+    assert(firstMove.exists(initialMoves.contains))
+    val afterE4 = initialMoves.find(_.toUci.uci == "e2e4").get.after
+    val replies = ChessRules.legalMoves(afterE4)
+    assert(OpeningBook.pickMove(List("e2e4"), afterE4).exists(replies.contains))
+    assert(OpeningBook.pickMove(Nil, afterE4).isEmpty)
+
   private def readFen(value: String): Position =
     Fen.readWithMoveNumber(Standard, Fen.Full(value)).get.position
 

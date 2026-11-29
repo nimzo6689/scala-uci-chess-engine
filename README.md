@@ -1,9 +1,9 @@
-# ucichess
+# Scala UCI Chess Engine
 
 Scala 3 で実装した sbt 構成の UCI 対応チェスエンジンです。  
 局面生成とルールは [scalachess](https://github.com/lichess-org/scalachess) を使い、JVM 版と Scala Native 版の両方をビルドできます。
 
-scalachess は Scala Native 向けアーティファクトを公開していないため、`third_party/scalachess` と、その依存である `third_party/scalalib` を Git submodule として取り込み、このリポジトリの sbt からソースをコンパイルします。
+scalachess は Scala Native 向けアーティファクトを公開していないため、`third_party/scalachess` と、その依存である `third_party/scalalib` を Git submodule として取り込み、このリポジトリの sbt からソースをコンパイルしています。
 
 ## セットアップ
 
@@ -29,7 +29,7 @@ Scala Native 版のビルドでは `clang` と `lld`（[build.sbt](build.sbt) �
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential clang lld
+sudo apt-get install -y build-essential clang libgc-dev lld
 ```
 
 ### 4. レーティング計測用の Stockfish（Ubuntu / Debian）
@@ -55,10 +55,6 @@ sbt assembly
 ```
 
 単独実行可能なファイルはリポジトリ直下の `target/jvm-chess-engine` に出力されます。
-
-```sh
-./target/jvm-chess-engine
-```
 
 Scala Native 版は C ツールチェーンを用意したうえで、次のコマンドでリンクします。
 
@@ -105,13 +101,3 @@ ORDER BY last_modified DESC, engine_name;
 ```sh
 duckdb rating-results.duckdb
 ```
-
-## Bloop
-
-Bloop のプロジェクト設定は sbt から生成します。
-
-```sh
-sbt bloopInstall
-```
-
-VS Code / Metals でビルドサーバーを再読み込みするときも、sbt プロジェクトをインポートしてください。

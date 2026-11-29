@@ -1,12 +1,22 @@
 //> using scala 3.10.1
 //> using option -Wunused:imports
 //> using dep "org.duckdb:duckdb_jdbc:2.0.1.0"
+//> using dep "com.github.lichess-org.scalachess::scalachess:18.1.0"
+//> using repository "https://jitpack.io"
 
 import java.io.*
 import java.sql.{Connection, DriverManager, Timestamp}
 import java.time.{Duration, Instant}
+import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import chess.{Game, Move as ChessMove, Ply, Tree}
+import chess.format.Uci
+import chess.format.pgn.{InitialComments, Move as PgnMove, Pgn, Tag, Tags}
+import chess.variant.Standard
 import scala.collection.mutable
 import scala.compiletime.uninitialized
 import scala.util.Using
@@ -28,9 +38,8 @@ object Config:
   val stockfishPath     = "/usr/games/stockfish"
   val jvmBinary         = "target/jvm-chess-engine"
   val nativeBinary      = "target/scala-native-chess-engine"
-  // 出力ファイル
-  val outputFile        = "rating-results.json"
   val duckdbFile        = "rating-results.duckdb"
+  val ddlFile           = "rating-schema.sql"
 
 // ─── UCI エンジンプロセスの管理 ──────────────────────────────────────────
 class UciEngine(name: String, cmd: Seq[String], cwd: File):
@@ -108,6 +117,41 @@ case class GameRecord(
   moves: List[String]
 )
 
+private def pgnResult(result: GameResult): String = result match
+  case GameResult.WhiteWin => "1-0"
+  case GameResult.BlackWin => "0-1"
+  case GameResult.Draw     => "1/2-1/2"
+
+private def toPgn(game: GameRecord): String =
+  var chessGame = Game(Standard.initialPosition)
+  val chessMoves = mutable.ListBuffer.empty[ChessMove]
+
+  for uci <- game.moves do
+    Uci(uci) match
+      case Some(move: Uci.Move) =>
+        chessGame.apply(move) match
+          case Right((nextGame, chessMove)) =>
+            chessGame = nextGame
+            chessMoves += chessMove
+          case Left(error) =>
+            throw RuntimeException(s"PGN変換に失敗しました: $uci: $error")
+      case _ =>
+        throw RuntimeException(s"PGN変換に失敗しました: 無効なUCI手 $uci")
+
+  val result = pgnResult(game.result)
+  val date = DateTimeFormatter.ofPattern("yyyy.MM.dd").format(LocalDate.now())
+  val tags = Tags(List(
+    Tag(_.Event, "Scala UCI Chess Engine Match"),
+    Tag(_.Site, "?"),
+    Tag(_.Date, date),
+    Tag(_.Round, game.round),
+    Tag(_.White, game.whiteEngine),
+    Tag(_.Black, game.blackEngine),
+    Tag(_.Result, result)
+  ))
+  val pgnMoves = chessMoves.toList.map(move => PgnMove(move.toSanStr))
+  Pgn(tags, InitialComments.empty, Tree.build(pgnMoves), Ply.initial.next).render.value
+
 // ─── 1 局を対局する ────────────────────────────────────────────────────
 def playGame(
   white: UciEngine,
@@ -170,138 +214,10 @@ def playGame(
 
   GameRecord(round, whiteName, blackName, result.getOrElse(GameResult.Draw), ply, moves.toList)
 
-// ─── Elo 計算 ──────────────────────────────────────────────────────────
-case class EloResult(
-  wins: Int,
-  losses: Int,
-  draws: Int,
-  totalGames: Int,
-  score: Double,
-  eloDifference: Double,
-  estimatedElo: Double,
-  errorMargin95: Double
-):
-  def winRate: Double = if totalGames > 0 then score / totalGames else 0.5
-
-def calculateElo(
-  games: Seq[GameRecord],
-  targetEngine: String,
-  referenceElo: Double
-): EloResult =
-  var wins   = 0
-  var losses = 0
-  var draws  = 0
-
-  for g <- games do
-    val isWhite = g.whiteEngine == targetEngine
-    g.result match
-      case GameResult.WhiteWin => if isWhite then wins += 1 else losses += 1
-      case GameResult.BlackWin => if isWhite then losses += 1 else wins += 1
-      case GameResult.Draw     => draws += 1
-
-  val total = wins + losses + draws
-  val score = wins.toDouble + draws.toDouble * 0.5
-  val winRate = if total > 0 then score / total else 0.5
-
-  // Elo difference: Δ = -400 * log10(1/W - 1) where W is win rate
-  val eloDiff =
-    if winRate <= 0.0 then -800.0
-    else if winRate >= 1.0 then 800.0
-    else -400.0 * math.log10(1.0 / winRate - 1.0)
-
-  // 95% 信頼区間の近似（二項分布の標準誤差ベース）
-  val errorMargin =
-    if total > 0 then
-      val se = math.sqrt(winRate * (1.0 - winRate) / total)
-      // Elo 感度 ≈ 400 / (ln(10) * W * (1-W))
-      val sensitivity = 400.0 / (math.log(10) * math.max(winRate * (1.0 - winRate), 0.001))
-      1.96 * se * sensitivity
-    else 0.0
-
-  EloResult(
-    wins = wins,
-    losses = losses,
-    draws = draws,
-    totalGames = total,
-    score = score,
-    eloDifference = eloDiff,
-    estimatedElo = referenceElo + eloDiff,
-    errorMargin95 = errorMargin
-  )
-
-// ─── JSON 出力 ──────────────────────────────────────────────────────────
-def escapeJson(s: String): String =
-  s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
-
 def gameResultStr(r: GameResult): String = r match
   case GameResult.WhiteWin => "1-0"
   case GameResult.BlackWin => "0-1"
   case GameResult.Draw     => "1/2-1/2"
-
-def toJson(
-  jvmResult: Option[(EloResult, Seq[GameRecord])],
-  nativeResult: Option[(EloResult, Seq[GameRecord])],
-  elapsedSeconds: Long
-): String =
-  def eloBlock(label: String, e: EloResult): String =
-    s"""|    "$label": {
-        |      "wins": ${e.wins},
-        |      "losses": ${e.losses},
-        |      "draws": ${e.draws},
-        |      "totalGames": ${e.totalGames},
-        |      "score": ${e.score},
-        |      "winRate": ${f"${e.winRate}%.4f"},
-        |      "eloDifference": ${f"${e.eloDifference}%.1f"},
-        |      "estimatedElo": ${f"${e.estimatedElo}%.1f"},
-        |      "errorMargin95pct": ${f"${e.errorMargin95}%.1f"}
-        |    }""".stripMargin
-
-  def gamesBlock(label: String, games: Seq[GameRecord]): String =
-    val entries = games.map: g =>
-      s"""|      {
-          |        "round": ${g.round},
-          |        "white": "${escapeJson(g.whiteEngine)}",
-          |        "black": "${escapeJson(g.blackEngine)}",
-          |        "result": "${gameResultStr(g.result)}",
-          |        "plyCount": ${g.plyCount}
-          |      }""".stripMargin
-    .mkString(",\n")
-    s"""|    "$label": [
-        |$entries
-        |    ]""".stripMargin
-
-  val ratingBlocks = Seq(
-    jvmResult.map((e, _) => eloBlock("jvm", e)),
-    nativeResult.map((e, _) => eloBlock("native", e))
-  ).flatten.mkString(",\n")
-
-  val gameBlocks = Seq(
-    jvmResult.map((_, gs) => gamesBlock("jvmVsStockfish", gs)),
-    nativeResult.map((_, gs) => gamesBlock("nativeVsStockfish", gs))
-  ).flatten.mkString(",\n")
-
-  val now = DateTimeFormatter.ISO_INSTANT.format(Instant.now())
-
-  s"""|{
-      |  "metadata": {
-      |    "timestamp": "$now",
-      |    "roundCount": ${Config.roundCount},
-      |    "gamesPerMatchup": ${Config.roundCount * 2},
-      |    "initialTimeMs": ${Config.initialTimeMs},
-      |    "incrementMs": ${Config.incrementMs},
-      |    "maxPly": ${Config.maxPly},
-      |    "stockfishSkillLevel": ${Config.stockfishSkill},
-      |    "stockfishElo": ${Config.stockfishElo},
-      |    "referenceElo": ${Config.stockfishElo},
-      |    "elapsedSeconds": $elapsedSeconds
-      |  },
-      |  "ratings": {
-      |$ratingBlocks
-      |  },
-      |  "games": {
-      |$gameBlocks
-      |  }
-      |}""".stripMargin
 
 // ─── DuckDB 永続化 ───────────────────────────────────────────────────────
 case class BuildVersionInfo(
@@ -322,113 +238,13 @@ class DuckDbStore(dbPath: String) extends AutoCloseable:
   initSchema()
 
   private def initSchema(): Unit =
+    val ddl = Files.readString(Path.of(Config.ddlFile), StandardCharsets.UTF_8)
     Using.resource(conn.createStatement()): stmt =>
-      stmt.execute("CREATE SEQUENCE IF NOT EXISTS seq_build_versions START 1")
-      stmt.execute("CREATE SEQUENCE IF NOT EXISTS seq_metadata START 1")
-      stmt.execute("CREATE SEQUENCE IF NOT EXISTS seq_results START 1")
-
-      stmt.execute(
-        """CREATE TABLE IF NOT EXISTS build_versions (
-          |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_build_versions'),
-          |  engine_name VARCHAR NOT NULL,
-          |  file_name VARCHAR NOT NULL,
-          |  last_modified TIMESTAMP NOT NULL,
-          |  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          |  UNIQUE (file_name, last_modified)
-          |)""".stripMargin
-      )
-
-      stmt.execute(
-        """CREATE TABLE IF NOT EXISTS metadata (
-          |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_metadata'),
-          |  started_at TIMESTAMP NOT NULL,
-          |  round_count INTEGER NOT NULL,
-          |  games_per_matchup INTEGER NOT NULL,
-          |  initial_time_ms BIGINT NOT NULL,
-          |  increment_ms BIGINT NOT NULL,
-          |  max_ply INTEGER NOT NULL,
-          |  stockfish_skill_level INTEGER NOT NULL,
-          |  stockfish_elo INTEGER NOT NULL,
-          |  reference_elo INTEGER NOT NULL,
-          |  elapsed_seconds BIGINT
-          |)""".stripMargin
-      )
-
-      stmt.execute(
-        """CREATE TABLE IF NOT EXISTS results (
-          |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_results'),
-          |  metadata_id BIGINT NOT NULL REFERENCES metadata(id),
-          |  build_version_id BIGINT NOT NULL REFERENCES build_versions(id),
-          |  round INTEGER NOT NULL,
-          |  game_index INTEGER NOT NULL,
-          |  engine_name VARCHAR NOT NULL,
-          |  engine_color VARCHAR NOT NULL,
-          |  white_engine VARCHAR NOT NULL,
-          |  black_engine VARCHAR NOT NULL,
-          |  result VARCHAR NOT NULL,
-          |  engine_outcome VARCHAR NOT NULL,
-          |  ply_count INTEGER NOT NULL,
-          |  moves VARCHAR NOT NULL,
-          |  played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-          |)""".stripMargin
-      )
-
-      stmt.execute(
-        """CREATE OR REPLACE VIEW rating_summary AS
-          |WITH stats AS (
-          |  SELECT
-          |    b.engine_name,
-          |    b.file_name,
-          |    b.last_modified,
-          |    m.reference_elo,
-          |    COUNT(*) AS total_games,
-          |    SUM(CASE WHEN r.engine_outcome = 'win'  THEN 1 ELSE 0 END) AS wins,
-          |    SUM(CASE WHEN r.engine_outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
-          |    SUM(CASE WHEN r.engine_outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
-          |    SUM(CASE
-          |      WHEN r.engine_outcome = 'win'  THEN 1.0
-          |      WHEN r.engine_outcome = 'draw' THEN 0.5
-          |      ELSE 0.0
-          |    END) AS score
-          |  FROM results r
-          |  JOIN build_versions b ON r.build_version_id = b.id
-          |  JOIN metadata m       ON r.metadata_id = m.id
-          |  GROUP BY b.engine_name, b.file_name, b.last_modified, m.reference_elo
-          |),
-          |elo AS (
-          |  SELECT
-          |    *,
-          |    CASE WHEN total_games > 0 THEN score / total_games ELSE 0.5 END AS win_rate
-          |  FROM stats
-          |)
-          |SELECT
-          |  engine_name,
-          |  file_name,
-          |  last_modified,
-          |  ROUND(
-          |    reference_elo + CASE
-          |      WHEN win_rate <= 0.0 THEN -800.0
-          |      WHEN win_rate >= 1.0 THEN  800.0
-          |      ELSE -400.0 * LOG10(1.0 / win_rate - 1.0)
-          |    END,
-          |    0
-          |  ) AS estimated_elo,
-          |  ROUND(
-          |    CASE
-          |      WHEN total_games > 0 THEN
-          |        1.96 * SQRT(win_rate * (1.0 - win_rate) / total_games)
-          |        * (400.0 / (LN(10) * GREATEST(win_rate * (1.0 - win_rate), 0.001)))
-          |      ELSE 0.0
-          |    END,
-          |    0
-          |  ) AS error_margin_95,
-          |  wins,
-          |  losses,
-          |  draws,
-          |  total_games,
-          |  ROUND(win_rate * 100.0, 1) AS win_rate_pct
-          |FROM elo""".stripMargin
-      )
+      ddl.split(';')
+        .iterator
+        .map(_.trim)
+        .filter(_.nonEmpty)
+        .foreach(stmt.execute)
 
   def getOrCreateBuildVersion(info: BuildVersionInfo): Long =
     val ts = Timestamp.from(info.lastModified)
@@ -512,7 +328,7 @@ class DuckDbStore(dbPath: String) extends AutoCloseable:
       ps.setString(9, gameResultStr(game.result))
       ps.setString(10, outcome)
       ps.setInt(11, game.plyCount)
-      ps.setString(12, game.moves.mkString(" "))
+      ps.setString(12, toPgn(game))
       ps.executeUpdate()
 
   override def close(): Unit =
@@ -525,9 +341,8 @@ def runMatchup(
   engineCmd: Seq[String],
   cwd: File,
   onGameFinished: (Int, Boolean, GameRecord) => Unit
-): (EloResult, Seq[GameRecord]) =
+): Unit =
   println(s"▶ $displayName vs Stockfish 開始")
-  val games = mutable.ListBuffer.empty[GameRecord]
 
   for round <- 1 to Config.roundCount do
     for (engineIsWhite, gameNum) <- Seq(true, false).zipWithIndex do
@@ -552,7 +367,6 @@ def runMatchup(
           else (stockfish, engine, "stockfish", engineName)
 
         val game = playGame(white, black, round, wName, bName)
-        games += game
 
         val gameIdx    = (round - 1) * 2 + gameNum + 1
         onGameFinished(gameIdx, engineIsWhite, game)
@@ -566,9 +380,6 @@ def runMatchup(
         try stockfish.quit() catch case _: Exception => ()
 
   println()
-  val seq = games.toSeq
-  val elo = calculateElo(seq, engineName, Config.stockfishElo.toDouble)
-  (elo, seq)
 
 case class CliOptions(runJvm: Boolean, runNative: Boolean)
 
@@ -621,10 +432,10 @@ def parseArgs(args: Seq[String]): CliOptions =
   println("=" * 60)
   println()
 
-  val (jvmResult, nativeResult, elapsedSec) = Using.resource(DuckDbStore(Config.duckdbFile)): db =>
+  val elapsedSec = Using.resource(DuckDbStore(Config.duckdbFile)): db =>
     val metadataId = db.insertMetadata(startTime)
 
-    val jvmRes = Option.when(opts.runJvm):
+    if opts.runJvm then
       val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("jvm", Config.jvmBinary))
       runMatchup(
         displayName = "JVM版",
@@ -636,7 +447,7 @@ def parseArgs(args: Seq[String]): CliOptions =
           db.insertResult(metadataId, buildVersionId, gameIdx, "jvm", engineIsWhite, game)
       )
 
-    val nativeRes = Option.when(opts.runNative):
+    if opts.runNative then
       val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("native", Config.nativeBinary))
       runMatchup(
         displayName = "Native版",
@@ -650,26 +461,10 @@ def parseArgs(args: Seq[String]): CliOptions =
 
     val elapsed = Duration.between(startTime, Instant.now()).getSeconds
     db.updateMetadataElapsed(metadataId, elapsed)
-    (jvmRes, nativeRes, elapsed)
-
-  // --- 結果集計 ---
-  val json       = toJson(jvmResult, nativeResult, elapsedSec)
-
-  val outFile = File(Config.outputFile)
-  Using(BufferedWriter(FileWriter(outFile))): w =>
-    w.write(json)
-    w.newLine()
-
-  def printSummary(label: String, e: EloResult): Unit =
-    println(f"  $label%-9s ${e.estimatedElo}%.0f ELO (±${e.errorMargin95}%.0f)")
-    println(f"            勝${e.wins} 負${e.losses} 分${e.draws} / ${e.totalGames}局 (勝率 ${e.winRate * 100}%.1f%%)")
+    elapsed
 
   println("=" * 60)
-  println("  測定結果サマリー")
-  println("=" * 60)
-  jvmResult.foreach((e, _) => printSummary("JVM版:", e))
-  nativeResult.foreach((e, _) => printSummary("Native版:", e))
+  println("  測定完了")
   println(s"  所要時間: ${elapsedSec}秒")
-  println(s"  結果ファイル: ${outFile.getAbsolutePath}")
   println(s"  DuckDB: ${File(Config.duckdbFile).getAbsolutePath}")
   println("=" * 60)

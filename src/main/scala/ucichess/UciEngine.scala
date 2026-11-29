@@ -216,12 +216,12 @@ object UciEngine:
   private def handleCommand(state: EngineState, command: UciCommand): (EngineState, Boolean) =
     command match
       case UciCommand.UciInfo =>
-        OpeningBook.preload()
         println("id name ScalaChess")
         println("id author OpenAI")
         println("uciok")
         (state, true)
       case UciCommand.IsReady =>
+        OpeningBook.preload()
         println("readyok")
         (state, true)
       case UciCommand.NewGame =>

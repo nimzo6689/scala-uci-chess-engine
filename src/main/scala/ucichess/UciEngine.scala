@@ -225,8 +225,8 @@ object UciEngine:
   private def handleCommand(state: EngineState, command: UciCommand): (EngineState, Boolean) =
     command match
       case UciCommand.UciInfo =>
-        println("id name ScalaChess")
-        println("id author OpenAI")
+        println(s"id name ${Platform.engineName}")
+        println("id author nimzo6689")
         println("uciok")
         (state, true)
       case UciCommand.IsReady =>

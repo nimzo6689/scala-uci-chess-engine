@@ -43,6 +43,9 @@ lazy val root = (project in file("."))
       Some(
         Seq(
           "#!/usr/bin/env sh",
+          // GUI アプリ（En Croissant 等）から起動されると mise/conda 等のツールチェーンが
+          // PATH に含まれないことがある。mise が管理する Java のパスを明示的に追加する。
+          """export PATH="/home/nimzo/.local/share/mise/installs/java/temurin-21/bin:$PATH"""",
           """exec java -Xms256m -Xmx1g -XX:+UseParallelGC -XX:+AlwaysPreTouch $JAVA_OPTS -jar "$0" "$@""""
         )
       )
@@ -59,6 +62,19 @@ lazy val native = (project in file("native"))
     name := "scala-native-chess-engine",
     Compile / unmanagedSourceDirectories ++= vendoredChessSources(baseDirectory.value.getParentFile),
     Compile / unmanagedSourceDirectories += baseDirectory.value.getParentFile / "src" / "main" / "scala",
+    Compile / unmanagedSourceDirectories += baseDirectory.value / "src" / "main" / "scala",
+    // src/main/scala/ucichess/Platform.scala は JVM 専用。
+    // native/src/main/scala/ucichess/Platform.scala を使わせるため、共有ソース側を除外する。
+    Compile / unmanagedSources / excludeFilter :=
+      new FileFilter {
+        val nativeSrc = (baseDirectory.value / "src").getCanonicalPath
+        val sep = java.io.File.separator
+        def accept(f: java.io.File): Boolean = {
+          val path = f.getCanonicalPath
+          path.endsWith(sep + "ucichess" + sep + "Platform.scala") &&
+            !path.startsWith(nativeSrc)
+        }
+      },
     scalacOptions += "-language:postfixOps",
     Compile / mainClass := Some("ucichess.ucichess"),
     Compile / crossTarget := (LocalRootProject / target).value,

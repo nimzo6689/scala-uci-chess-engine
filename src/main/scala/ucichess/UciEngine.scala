@@ -158,6 +158,15 @@ object UciEngine:
             val openingHistory = args match
               case "startpos" :: rest =>
                 Some(rest.span(_ != "moves")._2.drop(1).map(_.toLowerCase))
+              case "fen" :: rest =>
+                // Also recognise `position fen <initial FEN> moves ...` as an
+                // opening-book eligible line.  The initial FEN is the standard
+                // starting position defined by Fen.Full.initial.
+                val (fenParts, movesPart) = rest.span(_ != "moves")
+                val fenStr = fenParts.mkString(" ")
+                if fenStr == Standard.initialFen.value then
+                  Some(movesPart.drop(1).map(_.toLowerCase))
+                else None
               case _ => None
             Some(UciCommand.SetPosition(nextPosition, openingHistory))
           case Left(error) =>

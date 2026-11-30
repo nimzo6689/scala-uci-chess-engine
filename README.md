@@ -77,6 +77,9 @@ scala-cli run measure-rating.scala -- --jvm
 
 # Native 版のみ計測
 scala-cli run measure-rating.scala -- --native
+
+# JVM 版と Native 版同士を対戦させる
+scala-cli run measure-rating.scala -- --jvm-vs-native 
 ```
 
 ### DuckDB での結果保存と集計 SQL
@@ -93,11 +96,15 @@ scala-cli run measure-rating.scala -- --native
 
 計測スクリプトを実行すると、推定 ELO・95% 信頼区間・勝敗数・勝率をまとめた `rating_summary` ビューが作成されます。ビルドバージョンごとの集計は次の SQL で確認できます。
 
-```sql
-SELECT * FROM rating_summary
-ORDER BY last_modified DESC, engine_name;
-```
-
 ```sh
 duckdb rating-results.duckdb
+```
+
+```sql
+-- Stockfish 戦のレーティング
+SELECT * FROM rating_summary
+ORDER BY last_modified DESC, engine_name;
+
+-- JVM vs Native の直接対戦結果
+SELECT * FROM head_to_head_summary;
 ```

@@ -236,6 +236,7 @@ def getBuildVersionInfo(engineName: String, binaryPath: String): BuildVersionInf
 class DuckDbStore(dbPath: String) extends AutoCloseable:
   private val conn: Connection = DriverManager.getConnection(s"jdbc:duckdb:$dbPath")
   initSchema()
+  migrateMetadata()
 
   private def initSchema(): Unit =
     val ddl = Files.readString(Path.of(Config.ddlFile), StandardCharsets.UTF_8)
@@ -245,6 +246,77 @@ class DuckDbStore(dbPath: String) extends AutoCloseable:
         .map(_.trim)
         .filter(_.nonEmpty)
         .foreach(stmt.execute)
+
+  /** metadata テーブルが旧スキーマ（matchup_type なし / stockfish_* NOT NULL）の場合に再作成する。
+   *  DuckDB は外部キー依存があると RENAME も含む ALTER TABLE が一切できないため、
+   *  results → results_old にリネームして依存を切り、metadata を再作成し、
+   *  results も外部キー付きで再作成してデータをコピーする。 */
+  private def migrateMetadata(): Unit =
+    val needsMigration = Using.resource(conn.prepareStatement(
+      """SELECT COUNT(*) FROM information_schema.columns
+        |WHERE table_name = 'metadata'
+        |  AND column_name = 'stockfish_skill_level'
+        |  AND is_nullable = 'NO'""".stripMargin
+    )): ps =>
+      Using.resource(ps.executeQuery()): rs =>
+        rs.next() && rs.getInt(1) > 0
+
+    if needsMigration then
+      Using.resource(conn.createStatement()): stmt =>
+        // results が metadata を外部キー参照しているため、
+        // まず results を FK なしの一時テーブルにコピーして依存を解除する
+        stmt.execute("CREATE TABLE results_tmp AS SELECT * FROM results")
+        stmt.execute("DROP TABLE results")
+        // metadata を新スキーマで再作成
+        stmt.execute("ALTER TABLE metadata RENAME TO metadata_old")
+        stmt.execute(
+          """CREATE TABLE metadata (
+            |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_metadata'),
+            |  started_at TIMESTAMP NOT NULL,
+            |  matchup_type VARCHAR NOT NULL DEFAULT 'vs_stockfish',
+            |  round_count INTEGER NOT NULL,
+            |  games_per_matchup INTEGER NOT NULL,
+            |  initial_time_ms BIGINT NOT NULL,
+            |  increment_ms BIGINT NOT NULL,
+            |  max_ply INTEGER NOT NULL,
+            |  stockfish_skill_level INTEGER,
+            |  stockfish_elo INTEGER,
+            |  reference_elo INTEGER,
+            |  elapsed_seconds BIGINT
+            |)""".stripMargin
+        )
+        stmt.execute(
+          """INSERT INTO metadata
+            |  SELECT id, started_at, 'vs_stockfish',
+            |         round_count, games_per_matchup, initial_time_ms,
+            |         increment_ms, max_ply,
+            |         stockfish_skill_level, stockfish_elo, reference_elo,
+            |         elapsed_seconds
+            |  FROM metadata_old""".stripMargin
+        )
+        stmt.execute("DROP TABLE metadata_old")
+        // results を外部キー付きで再作成してデータをコピー
+        stmt.execute(
+          """CREATE TABLE results (
+            |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_results'),
+            |  metadata_id BIGINT NOT NULL REFERENCES metadata(id),
+            |  build_version_id BIGINT NOT NULL REFERENCES build_versions(id),
+            |  round INTEGER NOT NULL,
+            |  game_index INTEGER NOT NULL,
+            |  engine_name VARCHAR NOT NULL,
+            |  engine_color VARCHAR NOT NULL,
+            |  white_engine VARCHAR NOT NULL,
+            |  black_engine VARCHAR NOT NULL,
+            |  result VARCHAR NOT NULL,
+            |  engine_outcome VARCHAR NOT NULL,
+            |  ply_count INTEGER NOT NULL,
+            |  moves VARCHAR NOT NULL,
+            |  played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            |)""".stripMargin
+        )
+        stmt.execute("INSERT INTO results SELECT * FROM results_tmp")
+        stmt.execute("DROP TABLE results_tmp")
+        println("  [migration] metadata テーブルを新スキーマに移行しました")
 
   def getOrCreateBuildVersion(info: BuildVersionInfo): Long =
     val ts = Timestamp.from(info.lastModified)
@@ -268,23 +340,29 @@ class DuckDbStore(dbPath: String) extends AutoCloseable:
               insRs.next()
               insRs.getLong(1)
 
-  def insertMetadata(startedAt: Instant): Long =
+  def insertMetadata(startedAt: Instant, matchupType: String): Long =
     Using.resource(conn.prepareStatement(
       """INSERT INTO metadata (
-        |  started_at, round_count, games_per_matchup, initial_time_ms,
+        |  started_at, matchup_type, round_count, games_per_matchup, initial_time_ms,
         |  increment_ms, max_ply, stockfish_skill_level, stockfish_elo, reference_elo
-        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |RETURNING id""".stripMargin
     )): ps =>
       ps.setTimestamp(1, Timestamp.from(startedAt))
-      ps.setInt(2, Config.roundCount)
-      ps.setInt(3, Config.roundCount * 2)
-      ps.setLong(4, Config.initialTimeMs)
-      ps.setLong(5, Config.incrementMs)
-      ps.setInt(6, Config.maxPly)
-      ps.setInt(7, Config.stockfishSkill)
-      ps.setInt(8, Config.stockfishElo)
-      ps.setInt(9, Config.stockfishElo)
+      ps.setString(2, matchupType)
+      ps.setInt(3, Config.roundCount)
+      ps.setInt(4, Config.roundCount * 2)
+      ps.setLong(5, Config.initialTimeMs)
+      ps.setLong(6, Config.incrementMs)
+      ps.setInt(7, Config.maxPly)
+      if matchupType == "vs_stockfish" then
+        ps.setInt(8, Config.stockfishSkill)
+        ps.setInt(9, Config.stockfishElo)
+        ps.setInt(10, Config.stockfishElo)
+      else
+        ps.setNull(8, java.sql.Types.INTEGER)
+        ps.setNull(9, java.sql.Types.INTEGER)
+        ps.setNull(10, java.sql.Types.INTEGER)
       Using.resource(ps.executeQuery()): rs =>
         rs.next()
         rs.getLong(1)
@@ -381,7 +459,7 @@ def runMatchup(
 
   println()
 
-case class CliOptions(runJvm: Boolean, runNative: Boolean)
+case class CliOptions(runJvm: Boolean, runNative: Boolean, runJvmVsNative: Boolean)
 
 def parseArgs(args: Seq[String]): CliOptions =
   def printUsage(): Unit =
@@ -389,28 +467,74 @@ def parseArgs(args: Seq[String]): CliOptions =
       """使い方: scala-cli run measure-rating.scala -- [オプション]
         |
         |オプション:
-        |  --jvm       JVM 版のみ測定する
-        |  --native    Native 版のみ測定する
-        |  -h, --help  このヘルプを表示する
+        |  --jvm             JVM 版 vs Stockfish のみ測定する
+        |  --native          Native 版 vs Stockfish のみ測定する
+        |  --jvm-vs-native   JVM 版と Native 版の直接対戦のみ測定する
+        |  -h, --help        このヘルプを表示する
         |
-        |オプション未指定時は JVM 版と Native 版の両方を測定します。""".stripMargin
+        |オプション未指定時は JVM 版・Native 版の両方を Stockfish と対戦させます。""".stripMargin
     )
 
-  var jvm    = false
-  var native = false
+  var jvm          = false
+  var native       = false
+  var jvmVsNative  = false
 
   for arg <- args do
     arg match
-      case "--jvm"         => jvm = true
-      case "--native"      => native = true
-      case "-h" | "--help" => printUsage(); sys.exit(0)
+      case "--jvm"           => jvm = true
+      case "--native"        => native = true
+      case "--jvm-vs-native" => jvmVsNative = true
+      case "-h" | "--help"   => printUsage(); sys.exit(0)
       case other =>
         System.err.println(s"不明なオプション: $other")
         printUsage()
         sys.exit(1)
 
-  if !jvm && !native then CliOptions(runJvm = true, runNative = true)
-  else CliOptions(runJvm = jvm, runNative = native)
+  if jvmVsNative then
+    CliOptions(runJvm = false, runNative = false, runJvmVsNative = true)
+  else if !jvm && !native then
+    CliOptions(runJvm = true, runNative = true, runJvmVsNative = false)
+  else
+    CliOptions(runJvm = jvm, runNative = native, runJvmVsNative = false)
+
+// ─── JVM vs Native 直接対戦 ───────────────────────────────────────────────
+def runJvmVsNative(
+  cwd: File,
+  onGameFinished: (Int, Boolean, GameRecord) => Unit
+): Unit =
+  println("▶ JVM版 vs Native版 直接対戦 開始")
+
+  for round <- 1 to Config.roundCount do
+    // jvmIsWhite = true のゲームと false のゲームの両方を行う
+    for (jvmIsWhite, gameNum) <- Seq(true, false).zipWithIndex do
+      val jvm    = UciEngine("jvm",    Seq(s"./${Config.jvmBinary}"),    cwd)
+      val native = UciEngine("native", Seq(s"./${Config.nativeBinary}"), cwd)
+
+      try
+        jvm.start()
+        native.start()
+        jvm.initUci()
+        native.initUci()
+        jvm.isReady()
+        native.isReady()
+
+        val (white, black, wName, bName) =
+          if jvmIsWhite then (jvm, native, "jvm", "native")
+          else (native, jvm, "native", "jvm")
+
+        val game    = playGame(white, black, round, wName, bName)
+        val gameIdx = (round - 1) * 2 + gameNum + 1
+        onGameFinished(gameIdx, jvmIsWhite, game)
+
+        val totalGames = Config.roundCount * 2
+        val resultStr  = gameResultStr(game.result)
+        val side       = if jvmIsWhite then "JVM=W" else "JVM=B"
+        println(s"  [$gameIdx/$totalGames] R$round $side: $resultStr (${game.plyCount} ply)")
+      finally
+        try jvm.quit()    catch case _: Exception => ()
+        try native.quit() catch case _: Exception => ()
+
+  println()
 
 // ─── メイン ─────────────────────────────────────────────────────────────
 @main def main(args: String*): Unit =
@@ -419,8 +543,9 @@ def parseArgs(args: Seq[String]): CliOptions =
   val startTime = Instant.now()
 
   val targets = Seq(
-    Option.when(opts.runJvm)("JVM"),
-    Option.when(opts.runNative)("Native")
+    Option.when(opts.runJvm)("JVM vs Stockfish"),
+    Option.when(opts.runNative)("Native vs Stockfish"),
+    Option.when(opts.runJvmVsNative)("JVM vs Native")
   ).flatten.mkString(" / ")
 
   println("=" * 60)
@@ -428,14 +553,14 @@ def parseArgs(args: Seq[String]): CliOptions =
   println(s"  測定対象: $targets")
   println(s"  ラウンド数: ${Config.roundCount}（各マッチアップ ${Config.roundCount * 2} 局）")
   println(s"  持ち時間設定: 初期 ${Config.initialTimeMs / 1000}秒 + 1手 ${Config.incrementMs / 1000}秒")
-  println(s"  Stockfish Skill Level: ${Config.stockfishSkill}, ELO制限: ${Config.stockfishElo}")
+  if opts.runJvm || opts.runNative then
+    println(s"  Stockfish Skill Level: ${Config.stockfishSkill}, ELO制限: ${Config.stockfishElo}")
   println("=" * 60)
   println()
 
   val elapsedSec = Using.resource(DuckDbStore(Config.duckdbFile)): db =>
-    val metadataId = db.insertMetadata(startTime)
-
     if opts.runJvm then
+      val metadataId     = db.insertMetadata(startTime, "vs_stockfish")
       val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("jvm", Config.jvmBinary))
       runMatchup(
         displayName = "JVM版",
@@ -446,8 +571,10 @@ def parseArgs(args: Seq[String]): CliOptions =
         onGameFinished = (gameIdx, engineIsWhite, game) =>
           db.insertResult(metadataId, buildVersionId, gameIdx, "jvm", engineIsWhite, game)
       )
+      db.updateMetadataElapsed(metadataId, Duration.between(startTime, Instant.now()).getSeconds)
 
     if opts.runNative then
+      val metadataId     = db.insertMetadata(startTime, "vs_stockfish")
       val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("native", Config.nativeBinary))
       runMatchup(
         displayName = "Native版",
@@ -458,10 +585,21 @@ def parseArgs(args: Seq[String]): CliOptions =
         onGameFinished = (gameIdx, engineIsWhite, game) =>
           db.insertResult(metadataId, buildVersionId, gameIdx, "native", engineIsWhite, game)
       )
+      db.updateMetadataElapsed(metadataId, Duration.between(startTime, Instant.now()).getSeconds)
 
-    val elapsed = Duration.between(startTime, Instant.now()).getSeconds
-    db.updateMetadataElapsed(metadataId, elapsed)
-    elapsed
+    if opts.runJvmVsNative then
+      val metadataId       = db.insertMetadata(startTime, "jvm_vs_native")
+      val jvmVersionId     = db.getOrCreateBuildVersion(getBuildVersionInfo("jvm",    Config.jvmBinary))
+      val nativeVersionId  = db.getOrCreateBuildVersion(getBuildVersionInfo("native", Config.nativeBinary))
+      runJvmVsNative(
+        cwd = cwd,
+        onGameFinished = (gameIdx, jvmIsWhite, game) =>
+          db.insertResult(metadataId, jvmVersionId,    gameIdx, "jvm",    jvmIsWhite,  game)
+          db.insertResult(metadataId, nativeVersionId, gameIdx, "native", !jvmIsWhite, game)
+      )
+      db.updateMetadataElapsed(metadataId, Duration.between(startTime, Instant.now()).getSeconds)
+
+    Duration.between(startTime, Instant.now()).getSeconds
 
   println("=" * 60)
   println("  測定完了")

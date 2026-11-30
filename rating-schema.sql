@@ -13,19 +13,26 @@ CREATE TABLE IF NOT EXISTS build_versions (
 );
 
 -- 測定実行時の設定や経過時間
+-- matchup_type: 'vs_stockfish' | 'jvm_vs_native'
+-- vs_stockfish の場合のみ stockfish_skill_level / stockfish_elo / reference_elo を設定する
 CREATE TABLE IF NOT EXISTS metadata (
   id BIGINT PRIMARY KEY DEFAULT nextval('seq_metadata'),
   started_at TIMESTAMP NOT NULL,
+  matchup_type VARCHAR NOT NULL DEFAULT 'vs_stockfish',
   round_count INTEGER NOT NULL,
   games_per_matchup INTEGER NOT NULL,
   initial_time_ms BIGINT NOT NULL,
   increment_ms BIGINT NOT NULL,
   max_ply INTEGER NOT NULL,
-  stockfish_skill_level INTEGER NOT NULL,
-  stockfish_elo INTEGER NOT NULL,
-  reference_elo INTEGER NOT NULL,
+  stockfish_skill_level INTEGER,
+  stockfish_elo INTEGER,
+  reference_elo INTEGER,
   elapsed_seconds BIGINT
 );
+
+-- 既存 DB への差分適用（ALTER TABLE の前後でビューを退避・再作成する）
+DROP VIEW IF EXISTS rating_summary;
+DROP VIEW IF EXISTS head_to_head_summary;
 
 -- 1局ごとの対局結果と棋譜
 CREATE TABLE IF NOT EXISTS results (
@@ -46,9 +53,8 @@ CREATE TABLE IF NOT EXISTS results (
   played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- ビルドバージョンごとの勝敗集計、推定ELO、95%信頼区間を返すビュー
+-- Stockfish 戦ごとのビルドバージョン別勝敗集計、推定ELO、95%信頼区間
 CREATE OR REPLACE VIEW rating_summary AS
--- 勝数、敗数、引き分け数、スコア、基準ELOを集計する
 WITH stats AS (
   SELECT
     b.engine_name,
@@ -67,9 +73,9 @@ WITH stats AS (
   FROM results r
   JOIN build_versions b ON r.build_version_id = b.id
   JOIN metadata m       ON r.metadata_id = m.id
+  WHERE m.matchup_type = 'vs_stockfish'
   GROUP BY b.engine_name, b.file_name, b.last_modified, m.reference_elo
 ),
--- 勝率から推定ELOと95%信頼区間を計算するための中間データ
 elo AS (
   SELECT
     *,
@@ -103,3 +109,37 @@ SELECT
   total_games,
   ROUND(win_rate * 100.0, 1) AS win_rate_pct
 FROM elo;
+
+-- JVM vs Native の直接対戦結果集計（各エンジン視点で勝敗を集計）
+CREATE OR REPLACE VIEW head_to_head_summary AS
+WITH stats AS (
+  SELECT
+    b.engine_name,
+    b.file_name,
+    b.last_modified,
+    COUNT(*) AS total_games,
+    SUM(CASE WHEN r.engine_outcome = 'win'  THEN 1 ELSE 0 END) AS wins,
+    SUM(CASE WHEN r.engine_outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+    SUM(CASE WHEN r.engine_outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
+    SUM(CASE
+      WHEN r.engine_outcome = 'win'  THEN 1.0
+      WHEN r.engine_outcome = 'draw' THEN 0.5
+      ELSE 0.0
+    END) AS score
+  FROM results r
+  JOIN build_versions b ON r.build_version_id = b.id
+  JOIN metadata m       ON r.metadata_id = m.id
+  WHERE m.matchup_type = 'jvm_vs_native'
+  GROUP BY b.engine_name, b.file_name, b.last_modified
+)
+SELECT
+  engine_name,
+  file_name,
+  last_modified,
+  wins,
+  losses,
+  draws,
+  total_games,
+  ROUND(CASE WHEN total_games > 0 THEN score / total_games * 100.0 ELSE 0.0 END, 1) AS score_pct
+FROM stats
+ORDER BY last_modified DESC, engine_name;

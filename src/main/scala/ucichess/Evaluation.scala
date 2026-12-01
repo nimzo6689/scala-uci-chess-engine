@@ -1,12 +1,25 @@
 package ucichess
 
-import Constants.*
 import chess.*
 import chess.Bitboard.*
 import chess.Color.*
 import chess.Role.*
 
 object Evaluation:
+  private val TotalPhase = 24
+  private val PhaseScale = 256
+  private val PassedPawnBonus: Vector[Int] =
+    Vector(0, 10, 20, 40, 70, 110, 160, 0)
+  private val MobilityBonuses: Map[Role, Vector[Int]] = Map(
+    Knight -> Vector(-20, -10, 0, 10, 15, 20, 25, 30, 35),
+    Bishop -> Vector(-20, -10, 0, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60),
+    Rook   -> Vector(-20, -10, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60),
+    Queen  -> Vector(
+      -40, -20, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55,
+      60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125
+    )
+  )
+
   private final case class PhaseScore(mg: Int = 0, eg: Int = 0):
     def +(other: PhaseScore): PhaseScore =
       PhaseScore(mg + other.mg, eg + other.eg)

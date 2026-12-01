@@ -1,6 +1,7 @@
 CREATE SEQUENCE IF NOT EXISTS seq_build_versions START 1;
 CREATE SEQUENCE IF NOT EXISTS seq_metadata START 1;
 CREATE SEQUENCE IF NOT EXISTS seq_results START 1;
+CREATE SEQUENCE IF NOT EXISTS seq_search_nps START 1;
 
 -- エンジンバイナリごとのバージョン情報
 CREATE TABLE IF NOT EXISTS build_versions (
@@ -30,10 +31,6 @@ CREATE TABLE IF NOT EXISTS metadata (
   elapsed_seconds BIGINT
 );
 
--- 既存 DB への差分適用（ALTER TABLE の前後でビューを退避・再作成する）
-DROP VIEW IF EXISTS rating_summary;
-DROP VIEW IF EXISTS head_to_head_summary;
-
 -- 1局ごとの対局結果と棋譜
 CREATE TABLE IF NOT EXISTS results (
   id BIGINT PRIMARY KEY DEFAULT nextval('seq_results'),
@@ -52,6 +49,57 @@ CREATE TABLE IF NOT EXISTS results (
   moves VARCHAR NOT NULL,
   played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- UCI info 行から取得した各手の探索性能（その手で最後に報告された深度）
+CREATE TABLE IF NOT EXISTS search_nps (
+  id BIGINT PRIMARY KEY DEFAULT nextval('seq_search_nps'),
+  metadata_id BIGINT NOT NULL REFERENCES metadata(id),
+  build_version_id BIGINT NOT NULL REFERENCES build_versions(id),
+  round INTEGER NOT NULL,
+  game_index INTEGER NOT NULL,
+  ply INTEGER NOT NULL,
+  engine_name VARCHAR NOT NULL,
+  engine_color VARCHAR NOT NULL,
+  depth INTEGER NOT NULL,
+  nodes BIGINT NOT NULL,
+  time_ms BIGINT NOT NULL,
+  nps BIGINT NOT NULL,
+  recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- JVM vs Native のラウンドごとの平均 NPS と差（白番・黒番の両ゲームを集計）
+CREATE OR REPLACE VIEW head_to_head_nps_summary AS
+WITH engine_nps AS (
+  SELECT
+    s.metadata_id,
+    s.round,
+    s.engine_name,
+    AVG(s.nps) AS avg_nps,
+    COUNT(*) AS search_count
+  FROM search_nps s
+  JOIN metadata m ON m.id = s.metadata_id
+  WHERE m.matchup_type = 'jvm_vs_native'
+    AND s.engine_name IN ('jvm', 'native')
+  GROUP BY s.metadata_id, s.round, s.engine_name
+)
+SELECT
+  m.started_at,
+  j.metadata_id,
+  j.round,
+  ROUND(j.avg_nps, 0) AS jvm_avg_nps,
+  ROUND(n.avg_nps, 0) AS native_avg_nps,
+  ROUND(j.avg_nps - n.avg_nps, 0) AS nps_difference,
+  ROUND((j.avg_nps - n.avg_nps) * 100.0 / NULLIF(n.avg_nps, 0), 1)
+    AS nps_difference_pct,
+  j.search_count AS jvm_searches,
+  n.search_count AS native_searches
+FROM engine_nps j
+JOIN engine_nps n
+  ON n.metadata_id = j.metadata_id
+  AND n.round = j.round
+JOIN metadata m ON m.id = j.metadata_id
+WHERE j.engine_name = 'jvm'
+  AND n.engine_name = 'native';
 
 -- Stockfish 戦ごとのビルドバージョン別勝敗集計、推定ELO、95%信頼区間
 CREATE OR REPLACE VIEW rating_summary AS

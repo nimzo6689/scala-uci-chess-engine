@@ -74,10 +74,41 @@ class UciEngine(name: String, cmd: Seq[String], cwd: File):
     do ()
     line
 
-  /** "bestmove xxxx" を待ち、手を返す */
-  def readBestMove(timeoutMs: Long = 30_000): String =
-    val line = readUntil("bestmove", timeoutMs)
-    line.split("\\s+")(1)
+  /** bestmove と、その探索で最後に報告された UCI 統計を返す */
+  def readBestMove(timeoutMs: Long = 30_000): (String, Option[SearchInfo]) =
+    val deadline = System.currentTimeMillis() + timeoutMs
+    var line = ""
+    var latestSearchInfo = Option.empty[SearchInfo]
+    while
+      if System.currentTimeMillis() > deadline then
+        throw RuntimeException(s"[$name] timeout waiting for 'bestmove'")
+      line = reader.readLine()
+      if line == null then
+        throw RuntimeException(s"[$name] process ended unexpectedly")
+      if line.startsWith("info ") then
+        parseSearchInfo(line).foreach(info => latestSearchInfo = Some(info))
+      !line.startsWith("bestmove")
+    do ()
+    val bestMove = line.split("\\s+").lift(1).getOrElse(
+      throw RuntimeException(s"[$name] malformed bestmove response: $line")
+    )
+    (bestMove, latestSearchInfo)
+
+  private def parseSearchInfo(line: String): Option[SearchInfo] =
+    val tokens = line.split("\\s+")
+    def field(name: String): Option[Long] =
+      val index = tokens.indexOf(name)
+      if index >= 0 && index + 1 < tokens.length then tokens(index + 1).toLongOption
+      else None
+
+    for
+      depth <- field("depth").filter(value => value > 0 && value <= Int.MaxValue).map(_.toInt)
+      nodes <- field("nodes").filter(_ >= 0)
+      timeMs <- field("time").filter(_ >= 0)
+      nps <- field("nps").filter(_ >= 0)
+    yield SearchInfo(depth, nodes, timeMs, nps)
+
+  def engineName: String = name
 
   def initUci(): Unit =
     send("uci")
@@ -114,7 +145,18 @@ case class GameRecord(
   blackEngine: String,
   result: GameResult,
   plyCount: Int,
-  moves: List[String]
+  moves: List[String],
+  searchNps: List[SearchNps]
+)
+
+case class SearchInfo(depth: Int, nodes: Long, timeMs: Long, nps: Long)
+
+case class SearchNps(
+  round: Int,
+  ply: Int,
+  engineName: String,
+  engineColor: String,
+  info: SearchInfo
 )
 
 private def pgnResult(result: GameResult): String = result match
@@ -168,6 +210,7 @@ def playGame(
   var result: Option[GameResult] = None
   var whiteTimeMs = Config.initialTimeMs
   var blackTimeMs = Config.initialTimeMs
+  val searchNps = mutable.ListBuffer.empty[SearchNps]
 
   while result.isEmpty && ply < Config.maxPly do
     val isWhiteTurn = ply % 2 == 0
@@ -181,13 +224,13 @@ def playGame(
       s"go wtime $whiteTimeMs btime $blackTimeMs winc ${Config.incrementMs} binc ${Config.incrementMs}"
     )
 
-    val bestMove = try
+    val (bestMove, searchInfo) = try
       current.readBestMove(timeoutMs = currentRemaining + 15_000L)
     catch
       case e: RuntimeException =>
         // エンジンがクラッシュまたはタイムアウト → 相手の勝ち
         result = Some(if isWhiteTurn then GameResult.BlackWin else GameResult.WhiteWin)
-        ""
+        ("", None)
 
     val elapsedMs = (System.nanoTime() - thinkStartNanos) / 1_000_000L
     if result.isEmpty then
@@ -204,6 +247,14 @@ def playGame(
           // 手番側が指せない = 手番側の負け or 引き分け
           result = Some(if isWhiteTurn then GameResult.BlackWin else GameResult.WhiteWin)
         else
+          searchInfo.foreach: info =>
+            searchNps += SearchNps(
+              round,
+              ply + 1,
+              current.engineName,
+              if isWhiteTurn then "white" else "black",
+              info
+            )
           moves += bestMove
           ply += 1
 
@@ -212,7 +263,15 @@ def playGame(
           if ply >= Config.maxPly then
             result = Some(GameResult.Draw)
 
-  GameRecord(round, whiteName, blackName, result.getOrElse(GameResult.Draw), ply, moves.toList)
+  GameRecord(
+    round,
+    whiteName,
+    blackName,
+    result.getOrElse(GameResult.Draw),
+    ply,
+    moves.toList,
+    searchNps.toList
+  )
 
 def gameResultStr(r: GameResult): String = r match
   case GameResult.WhiteWin => "1-0"
@@ -236,7 +295,6 @@ def getBuildVersionInfo(engineName: String, binaryPath: String): BuildVersionInf
 class DuckDbStore(dbPath: String) extends AutoCloseable:
   private val conn: Connection = DriverManager.getConnection(s"jdbc:duckdb:$dbPath")
   initSchema()
-  migrateMetadata()
 
   private def initSchema(): Unit =
     val ddl = Files.readString(Path.of(Config.ddlFile), StandardCharsets.UTF_8)
@@ -246,77 +304,6 @@ class DuckDbStore(dbPath: String) extends AutoCloseable:
         .map(_.trim)
         .filter(_.nonEmpty)
         .foreach(stmt.execute)
-
-  /** metadata テーブルが旧スキーマ（matchup_type なし / stockfish_* NOT NULL）の場合に再作成する。
-   *  DuckDB は外部キー依存があると RENAME も含む ALTER TABLE が一切できないため、
-   *  results → results_old にリネームして依存を切り、metadata を再作成し、
-   *  results も外部キー付きで再作成してデータをコピーする。 */
-  private def migrateMetadata(): Unit =
-    val needsMigration = Using.resource(conn.prepareStatement(
-      """SELECT COUNT(*) FROM information_schema.columns
-        |WHERE table_name = 'metadata'
-        |  AND column_name = 'stockfish_skill_level'
-        |  AND is_nullable = 'NO'""".stripMargin
-    )): ps =>
-      Using.resource(ps.executeQuery()): rs =>
-        rs.next() && rs.getInt(1) > 0
-
-    if needsMigration then
-      Using.resource(conn.createStatement()): stmt =>
-        // results が metadata を外部キー参照しているため、
-        // まず results を FK なしの一時テーブルにコピーして依存を解除する
-        stmt.execute("CREATE TABLE results_tmp AS SELECT * FROM results")
-        stmt.execute("DROP TABLE results")
-        // metadata を新スキーマで再作成
-        stmt.execute("ALTER TABLE metadata RENAME TO metadata_old")
-        stmt.execute(
-          """CREATE TABLE metadata (
-            |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_metadata'),
-            |  started_at TIMESTAMP NOT NULL,
-            |  matchup_type VARCHAR NOT NULL DEFAULT 'vs_stockfish',
-            |  round_count INTEGER NOT NULL,
-            |  games_per_matchup INTEGER NOT NULL,
-            |  initial_time_ms BIGINT NOT NULL,
-            |  increment_ms BIGINT NOT NULL,
-            |  max_ply INTEGER NOT NULL,
-            |  stockfish_skill_level INTEGER,
-            |  stockfish_elo INTEGER,
-            |  reference_elo INTEGER,
-            |  elapsed_seconds BIGINT
-            |)""".stripMargin
-        )
-        stmt.execute(
-          """INSERT INTO metadata
-            |  SELECT id, started_at, 'vs_stockfish',
-            |         round_count, games_per_matchup, initial_time_ms,
-            |         increment_ms, max_ply,
-            |         stockfish_skill_level, stockfish_elo, reference_elo,
-            |         elapsed_seconds
-            |  FROM metadata_old""".stripMargin
-        )
-        stmt.execute("DROP TABLE metadata_old")
-        // results を外部キー付きで再作成してデータをコピー
-        stmt.execute(
-          """CREATE TABLE results (
-            |  id BIGINT PRIMARY KEY DEFAULT nextval('seq_results'),
-            |  metadata_id BIGINT NOT NULL REFERENCES metadata(id),
-            |  build_version_id BIGINT NOT NULL REFERENCES build_versions(id),
-            |  round INTEGER NOT NULL,
-            |  game_index INTEGER NOT NULL,
-            |  engine_name VARCHAR NOT NULL,
-            |  engine_color VARCHAR NOT NULL,
-            |  white_engine VARCHAR NOT NULL,
-            |  black_engine VARCHAR NOT NULL,
-            |  result VARCHAR NOT NULL,
-            |  engine_outcome VARCHAR NOT NULL,
-            |  ply_count INTEGER NOT NULL,
-            |  moves VARCHAR NOT NULL,
-            |  played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            |)""".stripMargin
-        )
-        stmt.execute("INSERT INTO results SELECT * FROM results_tmp")
-        stmt.execute("DROP TABLE results_tmp")
-        println("  [migration] metadata テーブルを新スキーマに移行しました")
 
   def getOrCreateBuildVersion(info: BuildVersionInfo): Long =
     val ts = Timestamp.from(info.lastModified)
@@ -408,6 +395,37 @@ class DuckDbStore(dbPath: String) extends AutoCloseable:
       ps.setInt(11, game.plyCount)
       ps.setString(12, toPgn(game))
       ps.executeUpdate()
+
+  def insertSearchNps(
+    metadataId: Long,
+    buildVersionIds: Map[String, Long],
+    gameIndex: Int,
+    records: List[SearchNps]
+  ): Unit =
+    Using.resource(conn.prepareStatement(
+      """INSERT INTO search_nps (
+        |  metadata_id, build_version_id, round, game_index, ply,
+        |  engine_name, engine_color, depth, nodes, time_ms, nps
+        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+    )): ps =>
+      records.foreach: record =>
+        val buildVersionId = buildVersionIds.getOrElse(
+          record.engineName,
+          throw RuntimeException(s"Build version not found for ${record.engineName}")
+        )
+        ps.setLong(1, metadataId)
+        ps.setLong(2, buildVersionId)
+        ps.setInt(3, record.round)
+        ps.setInt(4, gameIndex)
+        ps.setInt(5, record.ply)
+        ps.setString(6, record.engineName)
+        ps.setString(7, record.engineColor)
+        ps.setInt(8, record.info.depth)
+        ps.setLong(9, record.info.nodes)
+        ps.setLong(10, record.info.timeMs)
+        ps.setLong(11, record.info.nps)
+        ps.addBatch()
+      ps.executeBatch()
 
   override def close(): Unit =
     conn.close()
@@ -562,6 +580,8 @@ def runJvmVsNative(
     if opts.runJvm then
       val metadataId     = db.insertMetadata(startTime, "vs_stockfish")
       val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("jvm", Config.jvmBinary))
+      val stockfishVersionId =
+        db.getOrCreateBuildVersion(getBuildVersionInfo("stockfish", Config.stockfishPath))
       runMatchup(
         displayName = "JVM版",
         engineName = "jvm",
@@ -570,12 +590,20 @@ def runJvmVsNative(
         cwd = cwd,
         onGameFinished = (gameIdx, engineIsWhite, game) =>
           db.insertResult(metadataId, buildVersionId, gameIdx, "jvm", engineIsWhite, game)
+          db.insertSearchNps(
+            metadataId,
+            Map("jvm" -> buildVersionId, "stockfish" -> stockfishVersionId),
+            gameIdx,
+            game.searchNps
+          )
       )
       db.updateMetadataElapsed(metadataId, Duration.between(startTime, Instant.now()).getSeconds)
 
     if opts.runNative then
       val metadataId     = db.insertMetadata(startTime, "vs_stockfish")
       val buildVersionId = db.getOrCreateBuildVersion(getBuildVersionInfo("native", Config.nativeBinary))
+      val stockfishVersionId =
+        db.getOrCreateBuildVersion(getBuildVersionInfo("stockfish", Config.stockfishPath))
       runMatchup(
         displayName = "Native版",
         engineName = "native",
@@ -584,6 +612,12 @@ def runJvmVsNative(
         cwd = cwd,
         onGameFinished = (gameIdx, engineIsWhite, game) =>
           db.insertResult(metadataId, buildVersionId, gameIdx, "native", engineIsWhite, game)
+          db.insertSearchNps(
+            metadataId,
+            Map("native" -> buildVersionId, "stockfish" -> stockfishVersionId),
+            gameIdx,
+            game.searchNps
+          )
       )
       db.updateMetadataElapsed(metadataId, Duration.between(startTime, Instant.now()).getSeconds)
 
@@ -596,6 +630,12 @@ def runJvmVsNative(
         onGameFinished = (gameIdx, jvmIsWhite, game) =>
           db.insertResult(metadataId, jvmVersionId,    gameIdx, "jvm",    jvmIsWhite,  game)
           db.insertResult(metadataId, nativeVersionId, gameIdx, "native", !jvmIsWhite, game)
+          db.insertSearchNps(
+            metadataId,
+            Map("jvm" -> jvmVersionId, "native" -> nativeVersionId),
+            gameIdx,
+            game.searchNps
+          )
       )
       db.updateMetadataElapsed(metadataId, Duration.between(startTime, Instant.now()).getSeconds)
 

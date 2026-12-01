@@ -91,10 +91,11 @@ scala-cli run measure-rating.scala -- --jvm-vs-native
 - `build_versions`: エンジンのビルドバージョン情報（`file_name`, `last_modified`）
 - `metadata`: 実行ごとの設定・計測メタデータ（`started_at`, `round_count`, `initial_time_ms`, `stockfish_elo`, `reference_elo`, `elapsed_seconds` など）
 - `results`: 1 試合ごとの対局結果（`metadata_id`, `build_version_id`, `round`, `game_index`, `engine_name`, `engine_color`, `result`, `engine_outcome`, `ply_count`, `moves` など）
+- `search_nps`: 各手でエンジンが最後に報告した UCI 探索情報（`metadata_id`, `build_version_id`, `round`, `game_index`, `ply`, `engine_name`, `engine_color`, `depth`, `nodes`, `time_ms`, `nps`）。自作エンジンと対戦相手の両方を記録します。
 
 #### 集計ビュー
 
-計測スクリプトを実行すると、推定 ELO・95% 信頼区間・勝敗数・勝率をまとめた `rating_summary` ビューが作成されます。ビルドバージョンごとの集計は次の SQL で確認できます。
+計測スクリプトを実行すると、推定 ELO・95% 信頼区間・勝敗数・勝率をまとめた `rating_summary` ビューや、JVM と Native の NPS を比較する `head_to_head_nps_summary` ビューが作成されます。集計は次の SQL で確認できます。
 
 ```sh
 duckdb rating-results.duckdb
@@ -107,4 +108,16 @@ ORDER BY last_modified DESC, engine_name;
 
 -- JVM vs Native の直接対戦結果
 SELECT * FROM head_to_head_summary;
+
+-- エンジン・対局ごとの NPS 測定値
+SELECT engine_name, round, game_index, ply, depth, nodes, time_ms, nps
+FROM search_nps
+ORDER BY recorded_at DESC, game_index, ply;
+
+-- JVM vs Native: 各ラウンドの平均 NPS と差（白番・黒番の両ゲームを集計）
+SELECT *
+FROM head_to_head_nps_summary
+ORDER BY started_at DESC, metadata_id, round;
 ```
+
+`nps_difference` は JVM の平均 NPS から Native の平均 NPS を引いた値です。正の値なら JVM の NPS が高く、`nps_difference_pct` は Native の平均 NPS に対する差の割合です。
